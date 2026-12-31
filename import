@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+
+import pyarrow.parquet as pq
+from pyiceberg.catalog import load_catalog
+
+# 1. Connect to your quickstart's REST catalog + MinIO
+catalog = load_catalog(
+    "demo",
+    **{
+        "uri": "http://ice-rest-catalog:5000",
+        "token": "trustgraph-iceberg-token",        
+        "s3.endpoint": "http://garage:3900",
+        "s3.access-key-id": "GK000000000000000000000001",
+        "s3.secret-access-key": "b171f00be9be4c32c734f4c05fe64c527a8ab5eb823b376cfa8c2531f70fc427",
+        "s3.path-style-access": "true",
+        "s3.region": "garage",
+    }
+)
+
+catalog.create_namespace_if_not_exists("erp")
+
+imports = [
+    ('cost_centres', 'cost_centres.parquet'),
+    ('departments', 'departments.parquet'),
+    ('general_ledger', 'general_ledger.parquet'),
+    ('headcount', 'headcount.parquet'),
+    ('invoices_ap', 'invoices_ap.parquet'),
+    ('procurement', 'procurement.parquet'),
+    ('projects', 'projects.parquet'),
+    ('workforce_budget', 'workforce_budget.parquet'),
+]
+
+for table_name, parquet_path in imports:
+
+    arrow_table = pq.read_table(parquet_path)
+
+    iceberg_table = catalog.create_table_if_not_exists(
+        f"erp.{table_name}", schema=arrow_table.schema
+    )
+
+    iceberg_table.overwrite(arrow_table)
+
+    print(f"Loaded erp.{table_name} ({arrow_table.num_rows} rows)")

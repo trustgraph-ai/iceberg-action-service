@@ -1,0 +1,9 @@
+FROM docker.io/trustgraph/trustgraph-base:3.2.3
+
+RUN pip install --no-cache-dir 'pyiceberg[pyarrow]'
+
+COPY service.py /action-service/service.py
+
+WORKDIR /action-service/
+
+CMD ["python", "service.py"]
