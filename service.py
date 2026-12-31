@@ -1,27 +1,29 @@
 """
-Iceberg Action Service - executes structured queries against Apache Iceberg
-tables via PyIceberg.
+Iceberg Action Service - query and ingest for Apache Iceberg tables via
+PyIceberg.
 
-A general-purpose TrustGraph remote action service that translates
-QuerySpecArtifact queries into scans and runs them against an Apache Iceberg
-catalog.
+Runs two processors in a shared asyncio event loop:
 
-Inputs:
-    query: QuerySpecArtifact — a query specification with table,
-    columns, filters, ordering, limit, group_by, and aggregations.
+  QueryProcessor (topic: iceberg-query)
+    Translates QuerySpecArtifact queries into scans against an Iceberg
+    catalog.  Supports select (with filters, aggregations, ordering,
+    group_by, limit) and join.
 
-Outputs:
-    results: TabularArtifact with the query results.
+  IngestProcessor (topic: iceberg-ingest)
+    Handles IngestSpecArtifact operations: create-namespace, create-table,
+    and insert (append / overwrite).
 
-Example remote-action config:
-{
-    "iceberg-query": "{
-        \\"request-topic\\": \\"request:tg:iceberg-query\\",
-        \\"response-topic\\": \\"response:tg:iceberg-query\\"
-    }"
-}
+Catalog configuration via environment:
+    ICEBERG_CATALOG_TYPE     rest (default), hive, glue, sql, ...
+    ICEBERG_CATALOG_URI      catalog endpoint
+    ICEBERG_CATALOG_WAREHOUSE
+    ICEBERG_NAMESPACE        default namespace (default: "default")
+    ICEBERG_CATALOG_PROP_*   arbitrary catalog properties; double
+                             underscores map to dots, e.g.
+                             ICEBERG_CATALOG_PROP_S3__ENDPOINT -> s3.endpoint
 """
 
+import asyncio
 import datetime
 import decimal
 import json
@@ -40,18 +42,36 @@ from pyiceberg.expressions import (
     In, NotIn,
     IsNull, NotNull,
 )
+from pyiceberg.io.pyarrow import schema_to_pyarrow
 
 from trustgraph.base import RemoteActionService
 
 logger = logging.getLogger(__name__)
 
 default_ident = "iceberg-action-service"
-default_topic = "iceberg-query"
+query_topic = "iceberg-query"
+ingest_topic = "iceberg-ingest"
 
 BATCH_SIZE = 20
 
 AGGREGATION_FUNCTIONS = {"sum", "count", "avg", "min", "max"}
 
+ARROW_TYPE_MAP = {
+    "boolean": pa.bool_(),
+    "integer": pa.int32(),
+    "long": pa.int64(),
+    "float": pa.float32(),
+    "double": pa.float64(),
+    "string": pa.string(),
+    "date": pa.date32(),
+    "timestamp": pa.timestamp("us"),
+    "binary": pa.binary(),
+}
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
 
 def build_catalog():
     props = {}
@@ -67,8 +87,6 @@ def build_catalog():
     if warehouse:
         props["warehouse"] = warehouse
 
-    # Pass through ICEBERG_CATALOG_PROP_* env vars as catalog properties.
-    # Double underscores map to dots: ICEBERG_CATALOG_PROP_S3__ENDPOINT -> s3.endpoint
     prefix = "ICEBERG_CATALOG_PROP_"
     for key, val in os.environ.items():
         if key.startswith(prefix):
@@ -97,6 +115,30 @@ def validate_identifier(name, valid_set, kind="identifier"):
             f"Available: {', '.join(sorted(valid_set))}"
         )
 
+
+def _coerce(val):
+    if isinstance(val, (datetime.datetime, datetime.date)):
+        return val.isoformat()
+    if isinstance(val, datetime.timedelta):
+        return val.total_seconds()
+    if isinstance(val, decimal.Decimal):
+        return float(val)
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val
+
+
+def arrow_type_category(arrow_type):
+    if (pa.types.is_integer(arrow_type)
+            or pa.types.is_floating(arrow_type)
+            or pa.types.is_decimal(arrow_type)):
+        return "number"
+    return "string"
+
+
+# ---------------------------------------------------------------------------
+# Query helpers
+# ---------------------------------------------------------------------------
 
 def build_iceberg_filter(filters):
     """Translate QuerySpecArtifact filters to PyIceberg expressions.
@@ -208,27 +250,11 @@ def apply_ordering(arrow_table, ordering):
     return arrow_table.take(indices)
 
 
-def _coerce(val):
-    if isinstance(val, (datetime.datetime, datetime.date)):
-        return val.isoformat()
-    if isinstance(val, datetime.timedelta):
-        return val.total_seconds()
-    if isinstance(val, decimal.Decimal):
-        return float(val)
-    if isinstance(val, bytes):
-        return val.decode("utf-8", errors="replace")
-    return val
+# ---------------------------------------------------------------------------
+# QueryProcessor
+# ---------------------------------------------------------------------------
 
-
-def arrow_type_category(arrow_type):
-    if (pa.types.is_integer(arrow_type)
-            or pa.types.is_floating(arrow_type)
-            or pa.types.is_decimal(arrow_type)):
-        return "number"
-    return "string"
-
-
-class Processor(RemoteActionService):
+class QueryProcessor(RemoteActionService):
 
     inputs = {
         "query": {"artifact-type": "QuerySpecArtifact"},
@@ -241,14 +267,14 @@ class Processor(RemoteActionService):
         namespace = params.pop("namespace", None) or os.environ.get(
             "ICEBERG_NAMESPACE", "default"
         )
-        super(Processor, self).__init__(**params)
+        super(QueryProcessor, self).__init__(**params)
 
         self.catalog = build_catalog()
         self.namespace = namespace
         self.table_names = get_table_names(self.catalog, self.namespace)
 
         logger.info(
-            f"Iceberg action service initialized, "
+            f"QueryProcessor initialized, "
             f"namespace: {self.namespace}, "
             f"tables: {', '.join(sorted(self.table_names))}"
         )
@@ -563,12 +589,325 @@ class Processor(RemoteActionService):
 
         for action in parser._actions:
             if "--topic" in action.option_strings:
-                action.default = default_topic
+                action.default = query_topic
                 break
 
 
+# ---------------------------------------------------------------------------
+# IngestProcessor
+# ---------------------------------------------------------------------------
+
+class IngestProcessor(RemoteActionService):
+
+    inputs = {
+        "spec": {"artifact-type": "IngestSpecArtifact"},
+        "data": {"artifact-type": "TabularArtifact"},
+    }
+    outputs = {
+        "result": {"artifact-type": "TabularArtifact"},
+    }
+
+    def __init__(self, **params):
+        namespace = params.pop("namespace", None) or os.environ.get(
+            "ICEBERG_NAMESPACE", "default"
+        )
+        super(IngestProcessor, self).__init__(**params)
+
+        self.catalog = build_catalog()
+        self.namespace = namespace
+
+        logger.info(
+            f"IngestProcessor initialized, namespace: {self.namespace}"
+        )
+
+    async def process(self, invocation, inputs):
+
+        if "spec" not in inputs:
+            raise ValueError(
+                "Missing 'spec' (IngestSpecArtifact)"
+            )
+
+        spec = inputs["spec"][0]
+
+        if not isinstance(spec, dict) or "type" not in spec:
+            raise ValueError(
+                "Invalid ingest spec: must have a 'type' field"
+            )
+
+        spec_type = spec["type"]
+        t0 = time.monotonic()
+
+        if spec_type == "create-namespace":
+            result = self._create_namespace(spec)
+        elif spec_type == "create-table":
+            result = self._create_table(spec)
+        elif spec_type == "insert":
+            result = self._execute_insert(spec, inputs)
+        else:
+            raise ValueError(
+                f"Unsupported ingest type '{spec_type}'. "
+                f"Supported: create-namespace, create-table, insert"
+            )
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+
+        await invocation.send("result", result)
+
+        await self._emit_explain_detail(
+            invocation, spec, duration_ms,
+        )
+
+        await invocation.close()
+
+        return None
+
+    def _resolve_namespace(self, spec):
+        return spec.get("namespace", self.namespace)
+
+    def _create_namespace(self, spec):
+        ns = self._resolve_namespace(spec)
+        if not ns:
+            raise ValueError(
+                "create-namespace requires 'namespace'"
+            )
+
+        self.catalog.create_namespace_if_not_exists(ns)
+        logger.info(f"Namespace created: {ns}")
+
+        return {
+            "columns": [
+                {"name": "namespace", "type": "string"},
+                {"name": "status", "type": "string"},
+            ],
+            "rows": [{"namespace": ns, "status": "created"}],
+        }
+
+    def _create_table(self, spec):
+        table_name = spec.get("table")
+        if not table_name:
+            raise ValueError("create-table requires 'table'")
+
+        columns = spec.get("columns")
+        if not columns:
+            raise ValueError("create-table requires 'columns'")
+
+        fields = []
+        for col in columns:
+            name = col["name"]
+            col_type = col["type"]
+            arrow_type = ARROW_TYPE_MAP.get(col_type)
+            if arrow_type is None:
+                raise ValueError(
+                    f"Unknown column type '{col_type}'. "
+                    f"Supported: "
+                    f"{', '.join(sorted(ARROW_TYPE_MAP))}"
+                )
+            fields.append(pa.field(name, arrow_type))
+
+        arrow_schema = pa.schema(fields)
+        ns = self._resolve_namespace(spec)
+        identifier = f"{ns}.{table_name}"
+
+        self.catalog.create_table_if_not_exists(
+            identifier, schema=arrow_schema,
+        )
+
+        logger.info(f"Table created: {identifier}")
+
+        return {
+            "columns": [
+                {"name": "table", "type": "string"},
+                {"name": "status", "type": "string"},
+            ],
+            "rows": [{"table": identifier, "status": "created"}],
+        }
+
+    def _execute_insert(self, spec, inputs):
+        table_name = spec.get("table")
+        if not table_name:
+            raise ValueError("insert requires 'table'")
+
+        mode = spec.get("mode", "append")
+        if mode not in ("append", "overwrite"):
+            raise ValueError(
+                f"Unknown insert mode '{mode}'. "
+                f"Supported: append, overwrite"
+            )
+
+        data_batches = inputs.get("data", [])
+        if not data_batches:
+            raise ValueError(
+                "insert requires 'data' (TabularArtifact)"
+            )
+
+        all_rows = []
+        for batch in data_batches:
+            all_rows.extend(batch.get("rows", []))
+
+        if not all_rows:
+            raise ValueError("No data rows provided for insert")
+
+        ns = self._resolve_namespace(spec)
+        identifier = f"{ns}.{table_name}"
+        table = self.catalog.load_table(identifier)
+
+        arrow_schema = schema_to_pyarrow(table.schema())
+        arrow_table = pa.Table.from_pylist(all_rows, schema=arrow_schema)
+
+        if mode == "overwrite":
+            table.overwrite(arrow_table)
+        else:
+            table.append(arrow_table)
+
+        total = len(all_rows)
+        logger.info(
+            f"Inserted {total} rows into {identifier} (mode={mode})"
+        )
+
+        return {
+            "columns": [
+                {"name": "table", "type": "string"},
+                {"name": "rows_written", "type": "number"},
+                {"name": "mode", "type": "string"},
+            ],
+            "rows": [{
+                "table": identifier,
+                "rows_written": total,
+                "mode": mode,
+            }],
+        }
+
+    async def _emit_explain_detail(self, invocation, spec, duration_ms):
+        cap = invocation.explain_text_limit
+
+        def _cap(text):
+            if len(text) <= cap:
+                return text
+            return text[:cap] + f"... [{len(text)} chars]"
+
+        base_uri = (
+            invocation.parent_uri
+            or f"urn:tg:action:{invocation.run_id}:{invocation.step_id}"
+        )
+
+        spec_json = json.dumps(spec, indent=2)
+
+        node = {
+            "@id": base_uri + "/iceberg-ingest",
+            "@type": [
+                "http://www.w3.org/ns/prov#Entity",
+                "https://trustgraph.ai/ns/IcebergIngest",
+            ],
+            "http://www.w3.org/2000/01/rdf-schema#label": [
+                {"@value": "Iceberg Ingest"},
+            ],
+            "https://trustgraph.ai/ns/durationMs": [
+                {"@value": str(duration_ms)},
+            ],
+            "https://trustgraph.ai/ns/ingestSpec": [
+                {"@value": _cap(spec_json)},
+            ],
+            "https://trustgraph.ai/ns/ingestType": [
+                {"@value": spec.get("type", "")},
+            ],
+        }
+
+        if spec.get("table"):
+            node["https://trustgraph.ai/ns/table"] = [
+                {"@value": spec["table"]},
+            ]
+
+        if invocation.parent_uri:
+            node["http://www.w3.org/ns/prov#wasDerivedFrom"] = [
+                {"@id": invocation.parent_uri},
+            ]
+
+        await invocation.send_explain({"graph": [node]})
+
+    @staticmethod
+    def add_args(parser):
+        RemoteActionService.add_args(parser)
+
+        parser.add_argument(
+            "--namespace",
+            default=os.environ.get("ICEBERG_NAMESPACE", "default"),
+            help="Iceberg namespace (default: default)",
+        )
+
+        parser.add_argument(
+            "--catalog-uri",
+            default=os.environ.get("ICEBERG_CATALOG_URI"),
+            help="Iceberg catalog URI",
+        )
+
+        for action in parser._actions:
+            if "--topic" in action.option_strings:
+                action.default = ingest_topic
+                break
+
+
+# ---------------------------------------------------------------------------
+# Combined launcher
+# ---------------------------------------------------------------------------
+
+async def launch_all(args):
+    async with asyncio.TaskGroup() as tg:
+        q_args = dict(
+            args, topic=query_topic, id="iceberg-query", taskgroup=tg,
+        )
+        q = QueryProcessor(**q_args)
+        await q.start()
+        tg.create_task(q.run())
+
+        i_args = dict(
+            args, topic=ingest_topic, id="iceberg-ingest", taskgroup=tg,
+        )
+        i = IngestProcessor(**i_args)
+        await i.start()
+        tg.create_task(i.run())
+
+
 def run():
-    Processor.launch(default_ident, __doc__)
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    RemoteActionService.add_args(parser)
+
+    parser.add_argument(
+        "--namespace",
+        default=os.environ.get("ICEBERG_NAMESPACE", "default"),
+        help="Iceberg namespace (default: default)",
+    )
+    parser.add_argument(
+        "--catalog-uri",
+        default=os.environ.get("ICEBERG_CATALOG_URI"),
+        help="Iceberg catalog URI",
+    )
+
+    args = vars(parser.parse_args())
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    )
+
+    while True:
+        try:
+            asyncio.run(launch_all(args))
+        except Exception as e:
+            logger.error(f"Service error: {e}")
+            time.sleep(4)
+
+
+def run_query():
+    QueryProcessor.launch("iceberg-query-service", __doc__)
+
+
+def run_ingest():
+    IngestProcessor.launch("iceberg-ingest-service", __doc__)
 
 
 if __name__ == "__main__":
