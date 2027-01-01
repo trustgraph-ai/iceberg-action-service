@@ -371,7 +371,7 @@ class QueryProcessor(RemoteActionService):
         ordering = spec.get("ordering")
         limit = spec.get("limit")
 
-        if selected:
+        if selected and not (aggregations and group_by):
             for col in selected:
                 validate_identifier(col, set(column_info), "column")
         if group_by:
